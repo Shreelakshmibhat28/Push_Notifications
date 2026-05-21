@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <title>Push Test</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      padding: 20px;
+    }
+
+    .container {
+      max-width: 600px;
+      margin: 0 auto;
+    }
+
+    .notification-box {
+      border: 1px solid #ccc;
+      padding: 10px;
+      margin: 10px 0;
+      background: #f9f9f9;
+      border-radius: 5px;
+    }
+
+    button {
+      padding: 10px 20px;
+      margin: 5px;
+      cursor: pointer;
+      background: #007bff;
+      color: white;
+      border: none;
+      border-radius: 4px;
+    }
+
+    button:hover {
+      background: #0056b3;
+    }
+
+    .notifications-list {
+      max-height: 400px;
+      overflow-y: auto;
+      border: 1px solid #ddd;
+      padding: 10px;
+      background: #fff;
+    }
+
+    .error {
+      color: red;
+    }
+
+    .success {
+      color: green;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="container">
+    <h2>Notification Receiver</h2>
+
+    <div>
+      <label>Token (JWT):</label><br>
+      <input type="password" id="tokenInput" style="width: 100%; padding: 8px; margin: 5px 0;"
+        placeholder="Enter your JWT token">
+    </div>
+
+    <div>
+      <button onclick="connectToStream()">Connect to Notifications</button>
+      <button onclick="disconnectFromStream()">Disconnect</button>
+      <button onclick="subscribePush()">Subscribe to Push Notifications</button>
+    </div>
+
+    <div id="status" style="margin: 10px 0;"></div>
+
+    <h3>Received Notifications:</h3>
+    <div class="notifications-list" id="notificationsList">
+      <p style="color: #999;">No notifications yet...</p>
+    </div>
+  </div>
+
+  <script>
+    let eventSource = null;
+    let notificationCount = 0;
+
+    function connectToStream() {
+      const token = document.getElementById("tokenInput").value.trim();
+
+      if (!token) {
+        showStatus("Please enter a token", "error");
+        return;
+      }
+
+      if (eventSource) {
+        eventSource.close();
+      }
+
+      showStatus("Connecting...", "");
+
+      eventSource = new EventSource(`http://localhost:3000/notifications/stream?token=${encodeURIComponent(token)}`);
+
+      eventSource.onopen = () => {
+        showStatus("Connected to notification stream", "success");
+        notificationCount = 0;
+        document.getElementById("notificationsList").innerHTML = '<p style="color: #999;">Waiting for notifications...</p>';
+      };
+
+      eventSource.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          notificationCount++;
+          addNotification(data);
+        } catch (err) {
+          console.error("Failed to parse notification:", err);
+        }
+      };
+
+      eventSource.onerror = (err) => {
+        console.error("SSE Error:", err);
+        if (eventSource.readyState === EventSource.CLOSED) {
+          showStatus("Connection closed", "error");
+        } else {
+          showStatus("Connection error", "error");
+        }
+      };
+    }
+
+    function disconnectFromStream() {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+        showStatus("Disconnected", "");
+      }
+    }
+
+    function addNotification(data) {
+      const listDiv = document.getElementById("notificationsList");
+
+      if (listDiv.querySelector("p[style*='color: #999']")) {
+        listDiv.innerHTML = "";
+      }
+
+      const notifDiv = document.createElement("div");
+      notifDiv.className = "notification-box";
+      notifDiv.innerHTML = `
+        <strong>#${notificationCount}</strong><br>
+        <strong>Message:</strong> ${escapeHtml(data.message || "No message")}<br>
+        <strong>UserId:</strong> ${escapeHtml(data.userId || "N/A")}<br>
+        <strong>Time:</strong> ${new Date().toLocaleString()}<br>
+        ${data.scheduleAt ? `<strong>Scheduled at:</strong> ${data.scheduleAt}<br>` : ""}
+        ${data.status ? `<strong>Status:</strong>${data.status}` : ""}`;
+
+      listDiv.insertBefore(notifDiv, listDiv.firstChild);
+    }
+
+    function showStatus(message, type) {
+      const statusDiv = document.getElementById("status");
+      statusDiv.innerHTML = message;
+      statusDiv.className = type;
+    }
+
+    function escapeHtml(text) {
+      const div = document.createElement("div");
+      div.textContent = text;
+      return div.innerHTML;
+    }
+
+    async function subscribePush() {
+      const token = document.getElementById("tokenInput").value.trim();
+      if (!token) {
+        showStatus("Please enter a token to subscribe", "error");
+        return;
+      }
+
+      if ('serviceWorker' in navigator && 'PushManager' in window) {
+        try {
+          const permission = await Notification.requestPermission();
+          if (permission !== 'granted') {
+            throw new Error('Notification permission not granted');
+          }
+
+          const registration = await navigator.serviceWorker.register('/sw.js');
+          await navigator.serviceWorker.ready;
+
+          const vapidRes = await fetch('/vapidPublicKey');
+          const { publicKey } = await vapidRes.json();
+
+          const subscription = await registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlB64ToUint8Array(publicKey)
+          });
+
+          const saveRes = await fetch('/save-subscription', {
+            method: 'POST',
+            body: JSON.stringify({ subscription }),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + token
+            }
+          });
+
+          if (!saveRes.ok) {
+            throw new Error(`Failed to save subscription: ${saveRes.statusText}`);
+          }
+
+          showStatus("Subscribed to Push Notifications", "success");
+        } catch (err) {
+          console.error("Push Error", err);
+          showStatus("Push error: " + err.message, "error");
+        }
+      } else {
+        showStatus("Push messaging is not supported in your browser", "error");
+      }
+    }
+
+    function urlB64ToUint8Array(base64String) {
+      const padding = '='.repeat((4 - base64String.length % 4) % 4);
+      const base64 = (base64String + padding)
+        .replace(/\-/g, '+')
+        .replace(/_/g, '/');
+      const rawData = window.atob(base64);
+      const outputArray = new Uint8Array(rawData.length);
+      for (let i = 0; i < rawData.length; ++i) {
+        outputArray[i] = rawData.charCodeAt(i);
+      }
+      return outputArray;
+    }
+  </script>
+</body>
+
+</html>
